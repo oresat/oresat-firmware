@@ -1,0 +1,304 @@
+From 9b674affe7dcb47bdb17313ed9aaada3ee791a7f Mon Sep 17 00:00:00 2001
+From: Jason Yu <zejiang.yu@nxp.com>
+Date: Tue, 10 Nov 2026 15:40:53 +0800
+Subject: [PATCH] drivers: i2c: lpi2c: Extract common bus recovery
+
+Move GPIO bitbang recovery into a helper shared by the synchronous and
+RTIO drivers.
+
+Assisted-by: Copilot:GPT-6
+Signed-off-by: Jason Yu <zejiang.yu@nxp.com>
+---
+ drivers/i2c/CMakeLists.txt          |   2 +
+ drivers/i2c/i2c_mcux_lpi2c.c        |  80 ++---------------
+ drivers/i2c/i2c_mcux_lpi2c_common.c | 129 ++++++++++++++++++++++++++++
+ drivers/i2c/i2c_mcux_lpi2c_common.h |  17 ++++
+ 4 files changed, 156 insertions(+), 72 deletions(-)
+ create mode 100644 drivers/i2c/i2c_mcux_lpi2c_common.c
+ create mode 100644 drivers/i2c/i2c_mcux_lpi2c_common.h
+
+diff --git a/drivers/i2c/CMakeLists.txt b/drivers/i2c/CMakeLists.txt
+index 264071144492a..8d619f1f7f8b7 100644
+--- a/drivers/i2c/CMakeLists.txt
++++ b/drivers/i2c/CMakeLists.txt
+@@ -114,6 +114,7 @@ zephyr_library_sources_ifdef(CONFIG_I2C_XILINX_AXI i2c_xilinx_axi.c)
+ if(CONFIG_I2C_RTIO)
+   # zephyr-keep-sorted-start
+   zephyr_library_sources_ifdef(CONFIG_I2C_MAX32 i2c_max32_rtio.c)
++  zephyr_library_sources_ifdef(CONFIG_I2C_MCUX_LPI2C i2c_mcux_lpi2c_common.c)
+   zephyr_library_sources_ifdef(CONFIG_I2C_MCUX_LPI2C i2c_mcux_lpi2c_rtio.c)
+   zephyr_library_sources_ifdef(CONFIG_I2C_NRFX_TWI i2c_nrfx_twi_common.c)
+   zephyr_library_sources_ifdef(CONFIG_I2C_NRFX_TWI i2c_nrfx_twi_rtio.c)
+@@ -131,6 +132,7 @@ else()
+   # zephyr-keep-sorted-start
+   zephyr_library_sources_ifdef(CONFIG_I2C_MAX32 i2c_max32.c)
+   zephyr_library_sources_ifdef(CONFIG_I2C_MCUX_LPI2C i2c_mcux_lpi2c.c)
++  zephyr_library_sources_ifdef(CONFIG_I2C_MCUX_LPI2C i2c_mcux_lpi2c_common.c)
+   zephyr_library_sources_ifdef(CONFIG_I2C_NRFX_TWI i2c_nrfx_twi.c)
+   zephyr_library_sources_ifdef(CONFIG_I2C_NRFX_TWI i2c_nrfx_twi_common.c)
+   zephyr_library_sources_ifdef(CONFIG_I2C_NRFX_TWIM i2c_nrfx_twim.c)
+diff --git a/drivers/i2c/i2c_mcux_lpi2c.c b/drivers/i2c/i2c_mcux_lpi2c.c
+index 7dd3e09b62add..071fa7e2d837d 100644
+--- a/drivers/i2c/i2c_mcux_lpi2c.c
++++ b/drivers/i2c/i2c_mcux_lpi2c.c
+@@ -24,8 +24,7 @@
+ #include <zephyr/drivers/pinctrl.h>
+ 
+ #ifdef CONFIG_I2C_MCUX_LPI2C_BUS_RECOVERY
+-#include "i2c_bitbang.h"
+-#include <zephyr/drivers/gpio.h>
++#include "i2c_mcux_lpi2c_common.h"
+ #endif /* CONFIG_I2C_MCUX_LPI2C_BUS_RECOVERY */
+ 
+ #include <zephyr/logging/log.h>
+@@ -234,85 +233,22 @@ static int mcux_lpi2c_transfer(const struct device *dev, struct i2c_msg *msgs,
+ }
+ 
+ #if CONFIG_I2C_MCUX_LPI2C_BUS_RECOVERY
+-static void mcux_lpi2c_bitbang_set_scl(void *io_context, int state)
+-{
+-	const struct mcux_lpi2c_config *config = io_context;
+-
+-	gpio_pin_set_dt(&config->scl, state);
+-}
+-
+-static void mcux_lpi2c_bitbang_set_sda(void *io_context, int state)
+-{
+-	const struct mcux_lpi2c_config *config = io_context;
+-
+-	gpio_pin_set_dt(&config->sda, state);
+-}
+-
+-static int mcux_lpi2c_bitbang_get_sda(void *io_context)
+-{
+-	const struct mcux_lpi2c_config *config = io_context;
+-
+-	return gpio_pin_get_dt(&config->sda) == 0 ? 0 : 1;
+-}
+-
+ static int mcux_lpi2c_recover_bus(const struct device *dev)
+ {
+ 	const struct mcux_lpi2c_config *config = dev->config;
+ 	struct mcux_lpi2c_data *data = dev->data;
+-	struct i2c_bitbang bitbang_ctx;
+-	struct i2c_bitbang_io bitbang_io = {
+-		.set_scl = mcux_lpi2c_bitbang_set_scl,
+-		.set_sda = mcux_lpi2c_bitbang_set_sda,
+-		.get_sda = mcux_lpi2c_bitbang_get_sda,
+-	};
+-	uint32_t bitrate_cfg;
+-	int error = 0;
+-
+-	if (!gpio_is_ready_dt(&config->scl)) {
+-		LOG_ERR("SCL GPIO device not ready");
+-		return -EIO;
+-	}
+-
+-	if (!gpio_is_ready_dt(&config->sda)) {
+-		LOG_ERR("SDA GPIO device not ready");
+-		return -EIO;
+-	}
+-
+-	k_sem_take(&data->lock, K_FOREVER);
+-
+-	error = gpio_pin_configure_dt(&config->scl, GPIO_OUTPUT_HIGH);
+-	if (error != 0) {
+-		LOG_ERR("failed to configure SCL GPIO (err %d)", error);
+-		goto restore;
+-	}
+-
+-	error = gpio_pin_configure_dt(&config->sda, GPIO_OUTPUT_HIGH);
+-	if (error != 0) {
+-		LOG_ERR("failed to configure SDA GPIO (err %d)", error);
+-		goto restore;
+-	}
+-
+-	i2c_bitbang_init(&bitbang_ctx, &bitbang_io, (void *)config);
+-
+-	bitrate_cfg = i2c_map_dt_bitrate(config->bitrate) | I2C_MODE_CONTROLLER;
+-	error = i2c_bitbang_configure(&bitbang_ctx, bitrate_cfg);
+-	if (error != 0) {
+-		LOG_ERR("failed to configure I2C bitbang (err %d)", error);
+-		goto restore;
+-	}
++	int ret;
+ 
+-	error = i2c_bitbang_recover_bus(&bitbang_ctx);
+-	if (error != 0) {
+-		LOG_ERR("failed to recover bus (err %d)", error);
+-		goto restore;
++	ret = k_sem_take(&data->lock, K_FOREVER);
++	if (ret != 0) {
++		return ret;
+ 	}
+ 
+-restore:
+-	(void)pinctrl_apply_state(config->pincfg, PINCTRL_STATE_DEFAULT);
+-
++	ret = mcux_lpi2c_recover_bus_common(&config->scl, &config->sda, config->pincfg,
++					  config->bitrate);
+ 	k_sem_give(&data->lock);
+ 
+-	return error;
++	return ret;
+ }
+ #endif /* CONFIG_I2C_MCUX_LPI2C_BUS_RECOVERY */
+ 
+diff --git a/drivers/i2c/i2c_mcux_lpi2c_common.c b/drivers/i2c/i2c_mcux_lpi2c_common.c
+new file mode 100644
+index 0000000000000..3a3f1668b0ec4
+--- /dev/null
++++ b/drivers/i2c/i2c_mcux_lpi2c_common.c
+@@ -0,0 +1,129 @@
++/*
++ * Copyright 2019-2026, NXP
++ * Copyright (c) 2022 Vestas Wind Systems A/S
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <zephyr/logging/log.h>
++
++#include "i2c-priv.h"
++#include "i2c_bitbang.h"
++#include "i2c_mcux_lpi2c_common.h"
++
++LOG_MODULE_REGISTER(mcux_lpi2c_common, CONFIG_I2C_LOG_LEVEL);
++
++struct mcux_lpi2c_recovery_io {
++	const struct gpio_dt_spec *scl;
++	const struct gpio_dt_spec *sda;
++	int error;
++};
++
++static void mcux_lpi2c_bitbang_set_scl(void *context, int state)
++{
++	struct mcux_lpi2c_recovery_io *io = context;
++	int ret = gpio_pin_set_dt(io->scl, state);
++
++	if (ret < 0 && io->error == 0) {
++		io->error = ret;
++	}
++}
++
++static void mcux_lpi2c_bitbang_set_sda(void *context, int state)
++{
++	struct mcux_lpi2c_recovery_io *io = context;
++	int ret = gpio_pin_set_dt(io->sda, state);
++
++	if (ret < 0 && io->error == 0) {
++		io->error = ret;
++	}
++}
++
++static int mcux_lpi2c_bitbang_get_sda(void *context)
++{
++	struct mcux_lpi2c_recovery_io *io = context;
++	int ret = gpio_pin_get_dt(io->sda);
++
++	if (ret < 0) {
++		io->error = ret;
++		return 1;
++	}
++
++	return ret;
++}
++
++#ifdef CONFIG_I2C_GPIO_CLOCK_STRETCHING
++static int mcux_lpi2c_bitbang_get_scl(void *context)
++{
++	struct mcux_lpi2c_recovery_io *io = context;
++	int ret = gpio_pin_get_dt(io->scl);
++
++	if (ret < 0) {
++		io->error = ret;
++		return 1;
++	}
++
++	return ret;
++}
++#endif
++
++int mcux_lpi2c_recover_bus_common(const struct gpio_dt_spec *scl,
++				const struct gpio_dt_spec *sda,
++				const struct pinctrl_dev_config *pincfg, uint32_t bitrate)
++{
++	struct mcux_lpi2c_recovery_io io = {.scl = scl, .sda = sda};
++	const struct i2c_bitbang_io bitbang_io = {
++		.set_scl = mcux_lpi2c_bitbang_set_scl,
++		.set_sda = mcux_lpi2c_bitbang_set_sda,
++		.get_sda = mcux_lpi2c_bitbang_get_sda,
++#ifdef CONFIG_I2C_GPIO_CLOCK_STRETCHING
++		.get_scl = mcux_lpi2c_bitbang_get_scl,
++#endif
++	};
++	struct i2c_bitbang bitbang;
++	int ret;
++	int restore_ret;
++
++	if (!gpio_is_ready_dt(scl) || !gpio_is_ready_dt(sda)) {
++		LOG_ERR("Bus recovery GPIOs not ready");
++		return -EIO;
++	}
++
++	ret = gpio_pin_configure_dt(scl, GPIO_OUTPUT_HIGH);
++	if (ret != 0) {
++		LOG_ERR("Failed to configure SCL GPIO: %d", ret);
++		goto restore;
++	}
++
++	ret = gpio_pin_configure_dt(sda, GPIO_OUTPUT_HIGH);
++	if (ret != 0) {
++		LOG_ERR("Failed to configure SDA GPIO: %d", ret);
++		goto restore;
++	}
++
++	i2c_bitbang_init(&bitbang, &bitbang_io, &io);
++	ret = i2c_bitbang_configure(&bitbang, i2c_map_dt_bitrate(bitrate) | I2C_MODE_CONTROLLER);
++	if (ret != 0) {
++		LOG_ERR("Failed to configure I2C bitbang: %d", ret);
++		goto restore;
++	}
++
++	ret = i2c_bitbang_recover_bus(&bitbang);
++	if (io.error != 0) {
++		ret = io.error;
++	}
++	if (ret != 0) {
++		LOG_ERR("Bus recovery failed: %d", ret);
++	}
++
++restore:
++	restore_ret = pinctrl_apply_state(pincfg, PINCTRL_STATE_DEFAULT);
++	if (restore_ret != 0) {
++		LOG_ERR("Failed to restore I2C pins: %d", restore_ret);
++		if (ret == 0) {
++			ret = restore_ret;
++		}
++	}
++
++	return ret;
++}
+diff --git a/drivers/i2c/i2c_mcux_lpi2c_common.h b/drivers/i2c/i2c_mcux_lpi2c_common.h
+new file mode 100644
+index 0000000000000..767d0981d7c1d
+--- /dev/null
++++ b/drivers/i2c/i2c_mcux_lpi2c_common.h
+@@ -0,0 +1,17 @@
++/*
++ * SPDX-FileCopyrightText: Copyright 2026 NXP
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef ZEPHYR_DRIVERS_I2C_I2C_MCUX_LPI2C_COMMON_H_
++#define ZEPHYR_DRIVERS_I2C_I2C_MCUX_LPI2C_COMMON_H_
++
++#include <zephyr/drivers/gpio.h>
++#include <zephyr/drivers/pinctrl.h>
++
++/* The caller must serialize recovery with other controller operations. */
++int mcux_lpi2c_recover_bus_common(const struct gpio_dt_spec *scl,
++				const struct gpio_dt_spec *sda,
++				const struct pinctrl_dev_config *pincfg, uint32_t bitrate);
++
++#endif /* ZEPHYR_DRIVERS_I2C_I2C_MCUX_LPI2C_COMMON_H_ */

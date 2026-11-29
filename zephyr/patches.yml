@@ -2,11 +2,32 @@ checkout-command: git checkout .
 clean-command: git clean -d -f -x
 patches:
 - apply-command: git apply
+  apply-test-command: git apply --check
   author: Pete Skeggs
-  comments: 'Fix a problem with using an unsigned type in slope calc'
+  comments: Fix a problem with using an unsigned type in slope calc
   date: 2026-07-06
   email: plskeggs@noeticdesign.com
   module: zephyr
   path: zephyr/fix-stm32f09x-die-temp.patch
+  reverse-command: git apply --reverse
+  reverse-test-command: git apply --reverse --check
   sha256sum: e34c60777de5d71356c710ced8b75d37a753000d0251f396e6902cfd44cf2adc
   upstreamable: false
+- author: Jason Yu
+  date: '2026-11-10'
+  email: zejiang.yu@nxp.com
+  merge-pr: https://github.com/zephyrproject-rtos/zephyr/pull/126526
+  merge-status: false
+  module: zephyr
+  path: drivers-i2c-lpi2c-Extract-common-bus-recovery.patch
+  sha256sum: 475844f28de13f0caf864338a1ee9da9969a0d68c15105006d7f0124537efa3c
+  upstreamable: true
+- author: Jason Yu
+  date: '2026-11-10'
+  email: zejiang.yu@nxp.com
+  merge-pr: https://github.com/zephyrproject-rtos/zephyr/pull/126526
+  merge-status: false
+  module: zephyr
+  path: drivers-i2c-lpi2c-Add-RTIO-bus-recovery-support.patch
+  sha256sum: 25233a52277370349d071625a0de6da92fbf1df54e4cf672f4c786528f27347f
+  upstreamable: true
