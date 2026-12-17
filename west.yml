@@ -23,7 +23,7 @@ manifest:
           - canopennode
           - mcuboot
     - name: oresat-mag-app
-      revision: main
+      revision: feature-zephyr-4.5.0
       path: apps/mag
       #import: submanifests
     - name: oresat-reaction-wheel-app
